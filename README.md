@@ -15,8 +15,12 @@ This project is a static frontend plus Cloudflare Pages Functions.
 The repository is on GitHub, but this Cloudflare Pages project has historically needed an explicit Wrangler deploy after pushing code:
 
 ```bash
-npx wrangler pages deploy public --project-name marketing-dashboard --branch main
+npm run deploy
 ```
+
+It runs the smoke test, deploys, then asks the live website event door as a crawler would (nothing is stored) on the
+new deployment and on production, and fails loudly if the door does not answer. Never deploy with a bare
+`wrangler pages deploy`.
 
 Do not assume a GitHub push alone has updated the live dashboard. After deploying, check the live asset:
 

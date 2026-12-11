@@ -904,12 +904,51 @@ function tellGlasshouse(context, seen) {
   try { context.waitUntil(send); } catch { /* no waitUntil: the fetch still runs */ }
 }
 
+/*
+ * FENSTER'S OWN VISITS (Zac, 11/12: "they are internal, but who's been looking at our website apart from me?").
+ * A production visit is filed under environment 'internal' - stored and still told to Glasshouse, left out of every
+ * figure and funnel, which read 'production','legacy' - when it comes from:
+ *  - a device carrying the mark: the theme keeps the token from a link we give staff and sends it as `internal`;
+ *  - or a fixed line staff sign in to Glasshouse from (website_staff_address, written by Glasshouse on each sign-in,
+ *    apps/field/api/src/domains/marketing/marketing-website/staff-addresses.ts): an IPv6 /64, or an IPv4 address
+ *    signed in from on 2+ separate days that is not on a mobile network. Carrier NAT shares one mobile IPv4 address
+ *    among thousands of customers, so the visit's own network (request.cf.asn) is checked against the UK carriers.
+ * A journey keeps the environment it started with, so a visit never splits between the two.
+ * KEEP websiteAddressKey AND THE HASH ALIGNED WITH staff-addresses.ts: two copies of one rule.
+ */
+const WEBSITE_MOBILE_ASNS = new Set([12576, 25135, 35228, 60339, 206067]); // EE, Vodafone UK, O2 UK, Three UK
+
+function websiteAddressKey(ip) {
+  const a = String(ip || "").trim().toLowerCase();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(a)) return a;
+  if (!a.includes(":")) return null;
+  const [head = "", tail = ""] = a.split("::");
+  const h = head ? head.split(":") : [];
+  const t = tail ? tail.split(":") : [];
+  const groups = a.includes("::") ? [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill("0"), ...t] : h;
+  if (groups.length !== 8) return null;
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, "")).join(":");
+}
+
+async function websiteInternal(request, env, body) {
+  const mark = websiteText(body.internal, 120);
+  if (env.WEBSITE_INTERNAL_MARK && mark && mark === env.WEBSITE_INTERNAL_MARK) return true;
+  const key = websiteAddressKey(request.headers.get("CF-Connecting-IP"));
+  if (!key || !env.GLASSHOUSE_SEEN_KEY) return false;
+  const v4 = !key.includes(":");
+  if (v4 && (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(key) || WEBSITE_MOBILE_ASNS.has(Number(request.cf?.asn)))) return false;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${env.GLASSHOUSE_SEEN_KEY}|${key}`));
+  const hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const row = await env.DB.prepare("SELECT days FROM website_staff_address WHERE ip_hash = ?").bind(hash).first().catch(() => null);
+  return Boolean(row) && (!v4 || Number(row.days) >= 2);
+}
+
 async function websiteEvent(context) {
   const { request, env } = context;
   const origin = request.headers.get("Origin") || "";
   const body = await request.json().catch(() => ({}));
   const signed = signedWebsiteRequest(request, env);
-  const environment = websiteRequestEnvironment(request, body, signed);
+  let environment = websiteRequestEnvironment(request, body, signed);
   if (!environment) {
     return json({ error: "Untrusted website event" }, 403);
   }
@@ -934,6 +973,10 @@ async function websiteEvent(context) {
   const journeyId = websiteJourneyId(body.journey_id, event === "quote_completed" ? `UNATTRIBUTED-${crypto.randomUUID()}` : "");
   if (!journeyId) return json({ error: "A valid journey reference is required" }, 400, websiteCorsHeaders(origin));
   const existingJourney = await env.DB.prepare("SELECT visitor_id, environment FROM website_journeys WHERE journey_id = ?").bind(journeyId).first();
+  if (environment === "production") {
+    if (existingJourney?.environment === "internal") environment = "internal";
+    else if (!existingJourney && !signed && await websiteInternal(request, env, body)) environment = "internal";
+  }
   if (existingJourney?.environment && !["legacy", environment].includes(existingJourney.environment)) {
     return json({ error: "Journey belongs to another environment" }, 409, websiteCorsHeaders(origin));
   }
@@ -1019,9 +1062,9 @@ async function websiteEvent(context) {
     environment, trafficClass
   ).run();
 
-  if (environment === "production") {
+  if (environment === "production" || environment === "internal") {
     const src = [data.source, data.medium].filter(Boolean).join(" / ") || data.referrerHost || "";
-    tellGlasshouse(context, { j: data.journeyId, v: data.visitorId || null, e: data.event, p: data.pagePath, at: data.occurredAt, src });
+    tellGlasshouse(context, { j: data.journeyId, v: data.visitorId || null, e: data.event, p: data.pagePath, at: data.occurredAt, src, int: environment === "internal" });
   }
   return json({ ok: true, journey_id: data.journeyId }, 201, websiteCorsHeaders(origin));
 }
@@ -1090,10 +1133,11 @@ async function websiteStat(context) {
   try { body = JSON.parse(bodyText || "{}"); } catch {}
 
   const signed = signedWebsiteRequest(request, env);
-  const environment = websiteRequestEnvironment(request, body, signed);
+  let environment = websiteRequestEnvironment(request, body, signed);
   if (!environment) {
     return json({ error: "Untrusted website statistic" }, 403, websiteCorsHeaders(origin));
   }
+  if (environment === "production" && !signed && await websiteInternal(request, env, body)) environment = "internal";
 
   const event = websiteText(body.event, 40);
   if (!WEBSITE_STAT_TYPES.has(event)) {
@@ -1134,8 +1178,8 @@ async function websiteStat(context) {
     DO UPDATE SET count = website_statistical_aggregate_v2.count + 1
   `).bind(environment, day, hourUtc, event, pagePath, referrerHost, deviceType).run();
 
-  if (environment === "production") {
-    tellGlasshouse(context, { j: null, v: null, e: event, p: pagePath, at: now.toISOString(), src: referrerHost || null });
+  if (environment === "production" || environment === "internal") {
+    tellGlasshouse(context, { j: null, v: null, e: event, p: pagePath, at: now.toISOString(), src: referrerHost || null, int: environment === "internal" });
   }
   return json({ ok: true }, 201, websiteCorsHeaders(origin));
 }

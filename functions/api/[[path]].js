@@ -885,7 +885,27 @@ function websiteDuration(value) {
   return Number.isFinite(seconds) && seconds > 0 && seconds <= 1800 ? seconds : 0;
 }
 
-async function websiteEvent({ request, env }) {
+/*
+ * GLASSHOUSE HEARS EVERY STORED EVENT (Zac, 11/12: "Whenever someone's on the website, there should be a
+ * notification ... You should just update live."). After an event or statistic is stored, one POST tells the
+ * Glasshouse field Worker, which sends it on to the office's screens as a push. Fire-and-forget through
+ * waitUntil: a failure never slows or loses a tracked event. Production only; unset secret, nothing is sent.
+ * GLASSHOUSE_SEEN_URL and GLASSHOUSE_SEEN_KEY are Pages secrets (the Worker's WEBSITE_TRACKER_SECRET).
+ */
+function tellGlasshouse(context, seen) {
+  const { env } = context;
+  if (!env.GLASSHOUSE_SEEN_URL || !env.GLASSHOUSE_SEEN_KEY) return;
+  const send = fetch(env.GLASSHOUSE_SEEN_URL, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${env.GLASSHOUSE_SEEN_KEY}` },
+    body: JSON.stringify(seen),
+    signal: AbortSignal.timeout(4000)
+  }).then((r) => r.body?.cancel()).catch(() => undefined);
+  try { context.waitUntil(send); } catch { /* no waitUntil: the fetch still runs */ }
+}
+
+async function websiteEvent(context) {
+  const { request, env } = context;
   const origin = request.headers.get("Origin") || "";
   const body = await request.json().catch(() => ({}));
   const signed = signedWebsiteRequest(request, env);
@@ -999,6 +1019,10 @@ async function websiteEvent({ request, env }) {
     environment, trafficClass
   ).run();
 
+  if (environment === "production") {
+    const src = [data.source, data.medium].filter(Boolean).join(" / ") || data.referrerHost || "";
+    tellGlasshouse(context, { j: data.journeyId, v: data.visitorId || null, e: data.event, p: data.pagePath, at: data.occurredAt, src });
+  }
   return json({ ok: true, journey_id: data.journeyId }, 201, websiteCorsHeaders(origin));
 }
 
@@ -1058,7 +1082,8 @@ function websiteStatDevice(value, userAgent = "") {
   return /tablet|ipad/i.test(userAgent) ? "tablet" : /mobi|android/i.test(userAgent) ? "mobile" : "desktop";
 }
 
-async function websiteStat({ request, env }) {
+async function websiteStat(context) {
+  const { request, env } = context;
   const origin = request.headers.get("Origin") || "";
   const bodyText = await request.text();
   let body = {};
@@ -1109,6 +1134,9 @@ async function websiteStat({ request, env }) {
     DO UPDATE SET count = website_statistical_aggregate_v2.count + 1
   `).bind(environment, day, hourUtc, event, pagePath, referrerHost, deviceType).run();
 
+  if (environment === "production") {
+    tellGlasshouse(context, { j: null, v: null, e: event, p: pagePath, at: now.toISOString(), src: referrerHost || null });
+  }
   return json({ ok: true }, 201, websiteCorsHeaders(origin));
 }
 
